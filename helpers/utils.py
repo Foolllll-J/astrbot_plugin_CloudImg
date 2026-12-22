@@ -2,8 +2,6 @@ import os
 import re
 from urllib.parse import urlparse
 
-import aiohttp
-
 from astrbot import logger
 from astrbot.core.message.components import Image, Video
 
@@ -105,12 +103,9 @@ class UtilsMixin:
     async def download_image(self, url: str) -> bytes | None:
         """下载图片并返回字节数据"""
         try:
-            async with aiohttp.ClientSession(
-                connector=self._build_connector()
-            ) as session:
-                async with session.get(url) as resp:
-                    resp.raise_for_status()
-                    return await resp.read()
+            async with self._get_session().get(url) as resp:
+                resp.raise_for_status()
+                return await resp.read()
         except Exception as e:
             logger.error(
                 f"图片下载失败: url={self._redact_url_for_log(url)}, err={type(e).__name__}"

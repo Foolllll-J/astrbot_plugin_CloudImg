@@ -80,6 +80,7 @@ class CloudImgPlugin(Star, UtilsMixin, TelegramMixin, AiocqhttpMixin):
     def __init__(self, context: Context, config: dict):
         super().__init__(context)
         self.config = config
+        self._session: aiohttp.ClientSession | None = None
 
         # ── 图床连接 ──
         server = config.get("server", {})
@@ -330,6 +331,12 @@ class CloudImgPlugin(Star, UtilsMixin, TelegramMixin, AiocqhttpMixin):
             use_dns_cache=resolver is None,
         )
 
+    def _get_session(self) -> aiohttp.ClientSession:
+        """Reuse one session per plugin instance to keep TCP/TLS connections warm."""
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(connector=self._build_connector())
+        return self._session
+
     def _auth_headers(self) -> dict[str, str]:
         token = (self.api_token or "").strip()
         return {"Authorization": f"Bearer {token}"} if token else {}
@@ -371,33 +378,29 @@ class CloudImgPlugin(Star, UtilsMixin, TelegramMixin, AiocqhttpMixin):
         headers = self._auth_headers() if require_token or self.api_token else {}
 
         try:
-            async with aiohttp.ClientSession(
-                connector=self._build_connector()
-            ) as session:
-                async with session.request(
-                    method.upper(),
-                    url,
-                    params=params,
-                    data=data,
-                    headers=headers or None,
-                ) as response:
-                    response_text = await response.text()
-                    if response.status != 200:
-                        return self._handle_response_error(
-                            response.status, response_text
-                        )
+            session = self._get_session()
+            async with session.request(
+                method.upper(),
+                url,
+                params=params,
+                data=data,
+                headers=headers or None,
+            ) as response:
+                response_text = await response.text()
+                if response.status != 200:
+                    return self._handle_response_error(response.status, response_text)
 
-                    if not expect_json:
-                        return response_text
+                if not expect_json:
+                    return response_text
 
-                    text = (response_text or "").strip()
-                    if not text:
-                        return {}
-                    try:
-                        return json.loads(text)
-                    except json.JSONDecodeError:
-                        logger.error(f"API 响应不是有效 JSON: path={normalized_path}")
-                        return "操作失败: 图床返回了非 JSON 响应"
+                text = (response_text or "").strip()
+                if not text:
+                    return {}
+                try:
+                    return json.loads(text)
+                except json.JSONDecodeError:
+                    logger.error(f"API 响应不是有效 JSON: path={normalized_path}")
+                    return "操作失败: 图床返回了非 JSON 响应"
         except Exception as e:
             logger.error(
                 f"API 请求失败: method={method}, path={normalized_path}, "
@@ -708,6 +711,7 @@ class CloudImgPlugin(Star, UtilsMixin, TelegramMixin, AiocqhttpMixin):
                         return None, None, None, resolve_err
                     resolver = _PinnedResolver(addresses or [])
 
+                # Pinned resolver is per-URL (SSRF guard), so this path keeps its own session.
                 async with aiohttp.ClientSession(
                     connector=self._build_connector(resolver), timeout=timeout
                 ) as session:
@@ -1092,30 +1096,28 @@ class CloudImgPlugin(Star, UtilsMixin, TelegramMixin, AiocqhttpMixin):
             params["dir"] = folder_name
 
         try:
-            async with aiohttp.ClientSession(
-                connector=self._build_connector()
-            ) as session:
-                async with session.get(
-                    f"{self.base_url}/random", params=params
-                ) as response:
-                    if response.status != 200:
-                        response_text = await response.text()
-                        return self._handle_response_error(
-                            response.status, response_text
-                        )
+            session = self._get_session()
+            async with session.get(
+                f"{self.base_url}/random", params=params
+            ) as response:
+                if response.status != 200:
+                    response_text = await response.text()
+                    return self._handle_response_error(response.status, response_text)
 
-                    relative_file_path = (await response.text()).strip()
-                    if not relative_file_path:
-                        logger.error("Random API returned an empty path")
-                        return "请求失败：图床未返回媒体路径。"
+                relative_file_path = (await response.text()).strip()
+                if not relative_file_path:
+                    logger.error("Random API returned an empty path")
+                    return "请求失败：图床未返回媒体路径。"
 
-                    file_url = f"{self.base_url}{relative_file_path}"
-                    return {
-                        "chain": self._build_random_media_chain(file_url),
-                        "media_id": self._extract_media_id(relative_file_path),
-                        "file_url": file_url,
-                        "relative_file_path": relative_file_path,
-                    }
+                file_url = self.resolve_media_display_url(relative_file_path)
+                if not file_url:
+                    return "请求失败：无法解析图床媒体 URL，请检查 base_url 或 public_base_url。"
+                return {
+                    "chain": self._build_random_media_chain(file_url),
+                    "media_id": self._extract_media_id(relative_file_path),
+                    "file_url": file_url,
+                    "relative_file_path": relative_file_path,
+                }
         except Exception as e:
             logger.error(f"请求随机媒体失败: {e}")
             return "请求失败，请检查网络、base_url 与文件夹名。"
@@ -1310,54 +1312,50 @@ class CloudImgPlugin(Star, UtilsMixin, TelegramMixin, AiocqhttpMixin):
         params["returnFormat"] = "full"  # 使用完整格式
 
         try:
-            async with aiohttp.ClientSession(
-                connector=self._build_connector()
-            ) as session:
-                async with session.post(
-                    upload_url, data=data, params=params, headers=headers
-                ) as response:
-                    response_text = await response.text()
+            session = self._get_session()
+            async with session.post(
+                upload_url, data=data, params=params, headers=headers
+            ) as response:
+                response_text = await response.text()
 
-                    if response.status != 200:
-                        return self._handle_response_error(
-                            response.status, response_text
-                        )
+                if response.status != 200:
+                    return self._handle_response_error(response.status, response_text)
 
-                    try:
-                        response_json = json.loads(
-                            response_text
-                        )  # Use json.loads since we already have response_text
+                try:
+                    response_json = json.loads(
+                        response_text
+                    )  # Use json.loads since we already have response_text
 
-                        if isinstance(response_json, list) and len(response_json) > 0:
-                            src_path = response_json[0].get("src", "")
-                            if src_path:
-                                return self._build_upload_display_url(src_path)
-                            else:
-                                logger.error(
-                                    f"上传成功但未找到链接，响应: {response_text}"
-                                )
-                                return "上传成功但未找到链接"
-                        elif (
-                            "data" in response_json
-                            and isinstance(response_json["data"], list)
-                            and len(response_json["data"]) > 0
-                        ):
-                            src_path = response_json["data"][0].get("src", "")
-                            if src_path:
-                                return self._build_upload_display_url(src_path)
-                            else:
-                                logger.error(
-                                    f"上传成功但未找到链接，响应: {response_text}"
-                                )
-                                return "上传成功但未找到链接"
+                    if isinstance(response_json, list) and len(response_json) > 0:
+                        src_path = response_json[0].get("src", "")
+                        if src_path:
+                            return self._build_upload_display_url(src_path)
                         else:
-                            logger.error(f"上传响应格式错误，响应: {response_text}")
-                            return "上传响应格式错误"
-                    except json.JSONDecodeError:
-                        logger.error(
-                            f"上传响应不是有效的JSON格式，响应: {response_text}"
-                        )
-                        return "上传响应不是有效的JSON格式"
+                            logger.error(
+                                f"上传成功但未找到链接，响应: {response_text}"
+                            )
+                            return "上传成功但未找到链接"
+                    elif (
+                        "data" in response_json
+                        and isinstance(response_json["data"], list)
+                        and len(response_json["data"]) > 0
+                    ):
+                        src_path = response_json["data"][0].get("src", "")
+                        if src_path:
+                            return self._build_upload_display_url(src_path)
+                        else:
+                            logger.error(
+                                f"上传成功但未找到链接，响应: {response_text}"
+                            )
+                            return "上传成功但未找到链接"
+                    else:
+                        logger.error(f"上传响应格式错误，响应: {response_text}")
+                        return "上传响应格式错误"
+                except json.JSONDecodeError:
+                    logger.error(
+                        f"上传响应不是有效的JSON格式，响应: {response_text}"
+                    )
+                    return "上传响应不是有效的JSON格式"
         except Exception as e:
             logger.error(f"文件上传失败: err={type(e).__name__}")
             return "文件上传失败"
@@ -2296,4 +2294,7 @@ class CloudImgPlugin(Star, UtilsMixin, TelegramMixin, AiocqhttpMixin):
     async def terminate(self):
         """插件销毁时的清理工作"""
         await self._persist_keyword_recent_media_ids()
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
         logger.info("CF图床助手已卸载")
