@@ -31,6 +31,13 @@ class UtilsMixin:
     def _normalize_base_url(self, value: object) -> str:
         return str(value or "").strip().rstrip("/")
 
+    def _normalize_openlist_directory(self, value: object) -> str:
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        directory = raw.strip("/")
+        return f"/{directory}" if directory else "/"
+
     def _build_url_from_base(self, base_url: str, path: str) -> str:
         normalized_base = self._normalize_base_url(base_url)
         normalized_path = (path or "").strip()

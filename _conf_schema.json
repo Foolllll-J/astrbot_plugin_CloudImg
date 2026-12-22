@@ -171,5 +171,46 @@
             }
         },
         "default": []
+    },
+    "direct_link": {
+        "type": "object",
+        "description": "直链加速",
+        "hint": "默认关闭，不确定是否需要时保持关闭即可。适用于图床中转下载慢的场景：存储经 OpenList/Alist 挂载且能返回存储直链时，开启后由 Bot 直接下载直链，失败自动回退图床链接。",
+        "default": {},
+        "items": {
+            "enable": {
+                "description": "启用直链加速",
+                "type": "bool",
+                "hint": "保持关闭即可；关闭后不会请求 OpenList。",
+                "default": false
+            },
+            "openlist_url": {
+                "description": "OpenList 服务地址",
+                "type": "string",
+                "hint": "如 http://127.0.0.1:5244，留空不生效。",
+                "condition": {
+                    "enable": true
+                },
+                "default": ""
+            },
+            "openlist_token": {
+                "description": "OpenList 令牌",
+                "type": "string",
+                "hint": "OpenList 后台「设置 → 其他」页的令牌，点「复制令牌」填入，留空不生效。",
+                "condition": {
+                    "enable": true
+                },
+                "default": ""
+            },
+            "openlist_base_directory": {
+                "description": "图床目录（OpenList）",
+                "type": "string",
+                "hint": "图床文件在 OpenList 中的完整目录，如 /移动云盘/图床，留空不生效。",
+                "condition": {
+                    "enable": true
+                },
+                "default": ""
+            }
+        }
     }
 }

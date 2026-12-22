@@ -95,6 +95,19 @@ class CloudImgPlugin(Star, UtilsMixin, TelegramMixin, AiocqhttpMixin):
         self.api_token = str(server.get("api_token", "") or "").strip()
         self.random_path_suffix = "/random?form=text"
 
+        # ── 直链加速 ──
+        direct_link = config.get("direct_link") or {}
+        self.direct_link_enabled = bool(direct_link.get("enable", False))
+        self.openlist_url = self._normalize_base_url(
+            direct_link.get("openlist_url", "")
+        )
+        self.openlist_token = str(
+            direct_link.get("openlist_token", "") or ""
+        ).strip()
+        self.openlist_base_directory = self._normalize_openlist_directory(
+            direct_link.get("openlist_base_directory", "")
+        )
+
         # ── 上传设置 ──
         upload = config.get("upload", {})
         self.upload_admin_only = upload.get("admin_only", True)
@@ -435,6 +448,68 @@ class CloudImgPlugin(Star, UtilsMixin, TelegramMixin, AiocqhttpMixin):
         ):
             return ""
         return resolved
+
+    @staticmethod
+    def _extract_relative_file_path(path: str) -> str:
+        value = (path or "").strip()
+        if "://" in value:
+            value = urlparse(value).path
+        value = value.split("?", 1)[0].split("#", 1)[0]
+        value = unquote(value).strip("/")
+        if value.startswith("file/"):
+            value = value[len("file/"):]
+        return value.strip("/")
+
+    async def resolve_direct_link(self, relative_path: str) -> str | None:
+        """Resolve an imgbed relative path to a storage direct link via OpenList."""
+        if not (
+            self.direct_link_enabled
+            and self.openlist_url
+            and self.openlist_token
+            and self.openlist_base_directory
+        ):
+            return None
+
+        relative = self._extract_relative_file_path(relative_path)
+        if not relative:
+            return None
+
+        base = self.openlist_base_directory.rstrip("/")
+        try:
+            # 短超时，失败时尽快回退图床地址
+            timeout = aiohttp.ClientTimeout(total=5)
+            async with self._get_session().post(
+                f"{self.openlist_url}/api/fs/link",
+                json={"path": f"{base}/{relative}"},
+                headers={"Authorization": self.openlist_token},
+                timeout=timeout,
+            ) as response:
+                if response.status != 200:
+                    return None
+                result = await response.json()
+        except Exception as e:
+            logger.debug(
+                f"直链获取失败，回退图床地址: path={relative}, "
+                f"err={type(e).__name__}: {e}"
+            )
+            return None
+
+        if not isinstance(result, dict) or result.get("code") != 200:
+            return None
+        data = result.get("data")
+        if not isinstance(data, dict):
+            return None
+        # 部分驱动依赖自定义请求头，媒体链无法携带，按失败处理
+        if data.get("header"):
+            return None
+        return str(data.get("url") or "").strip() or None
+
+    async def resolve_media_entry_url(self, relative_path: str) -> str:
+        """Prefer a direct link and fall back to the imgbed display URL."""
+        direct_url = await self.resolve_direct_link(relative_path)
+        if direct_url:
+            return direct_url
+        return self.resolve_media_display_url(relative_path)
 
     def guess_media_type(self, path_or_url: str) -> str:
         value = path_or_url or ""
@@ -933,23 +1008,18 @@ class CloudImgPlugin(Star, UtilsMixin, TelegramMixin, AiocqhttpMixin):
         self.keyword_recent_media_ids[keyword] = history
         await self._persist_keyword_recent_media_ids()
 
-    def _build_random_media_chain(self, file_url: str) -> list:
-        parsed_path = urlparse(file_url).path.lower()
-        video_exts = (
-            ".mp4",
-            ".avi",
-            ".mov",
-            ".mkv",
-            ".wmv",
-            ".flv",
-            ".webm",
-            ".m4v",
-        )
-        if any(parsed_path.endswith(ext) for ext in video_exts):
+    def _build_random_media_chain(
+        self, file_url: str, source_path: str = ""
+    ) -> list:
+        # Direct links may lack a file extension; classify by the original path.
+        media_type = self.guess_media_type(source_path or file_url)
+        if media_type == "video":
             return [Video.fromURL(file_url)]
         return [Image.fromURL(file_url)]
 
-    def _build_list_media_chain(self, file_url: str, file_item: object) -> list:
+    def _build_list_media_chain(
+        self, file_url: str, file_item: object, source_path: str = ""
+    ) -> list:
         metadata = file_item.get("metadata", {}) if isinstance(file_item, dict) else {}
         mime_type = str(
             metadata.get("File-Mime") or metadata.get("FileType") or ""
@@ -958,7 +1028,7 @@ class CloudImgPlugin(Star, UtilsMixin, TelegramMixin, AiocqhttpMixin):
             return [Video.fromURL(file_url)]
         if mime_type.startswith("image/"):
             return [Image.fromURL(file_url)]
-        return self._build_random_media_chain(file_url)
+        return self._build_random_media_chain(file_url, source_path)
 
     async def _fetch_tagged_random_media_entry(
         self,
@@ -1050,12 +1120,14 @@ class CloudImgPlugin(Star, UtilsMixin, TelegramMixin, AiocqhttpMixin):
             if not relative_file_path:
                 return "请求失败：图床列表未返回媒体路径。"
 
-            file_url = self.resolve_media_display_url(relative_file_path)
+            file_url = await self.resolve_media_entry_url(relative_file_path)
             if not file_url:
                 return "请求失败：无法解析图床媒体 URL，请检查 base_url 或 public_base_url。"
 
             return {
-                "chain": self._build_list_media_chain(file_url, file_item),
+                "chain": self._build_list_media_chain(
+                    file_url, file_item, relative_file_path
+                ),
                 "media_id": self._extract_media_id(relative_file_path),
                 "file_url": file_url,
                 "relative_file_path": relative_file_path,
@@ -1109,11 +1181,13 @@ class CloudImgPlugin(Star, UtilsMixin, TelegramMixin, AiocqhttpMixin):
                     logger.error("Random API returned an empty path")
                     return "请求失败：图床未返回媒体路径。"
 
-                file_url = self.resolve_media_display_url(relative_file_path)
+                file_url = await self.resolve_media_entry_url(relative_file_path)
                 if not file_url:
                     return "请求失败：无法解析图床媒体 URL，请检查 base_url 或 public_base_url。"
                 return {
-                    "chain": self._build_random_media_chain(file_url),
+                    "chain": self._build_random_media_chain(
+                        file_url, relative_file_path
+                    ),
                     "media_id": self._extract_media_id(relative_file_path),
                     "file_url": file_url,
                     "relative_file_path": relative_file_path,
